@@ -9,7 +9,8 @@ batch has ended.
 Backends:
     MongoImageHost — a MongoDB collection; something else (e.g. your API)
                      serves `<public_base_url>/<id>` from it.
-    S3ImageHost    — a publicly readable S3 bucket (or a CDN in front of it).
+    S3ImageHost    — an S3 bucket: public (or behind a CDN), or private with
+                     presigned GET URLs (e.g. Cloudflare R2).
 
 Ids are random and unguessable (the URL is the only access control), with the
 image's extension so upstreams that sniff the URL see the type.
@@ -157,23 +158,45 @@ class MongoImageHost:
 
 
 class S3ImageHost:
-    """Images as objects `<prefix><id>` in a publicly readable S3 bucket.
+    """Images as objects `<prefix><id>` in an S3 bucket.
 
-    `client` is a boto3 S3 client (any S3-compatible store, e.g. MinIO, via its
-    `endpoint_url`). The URL is `<public_base_url>/<prefix><id>`.
+    `client` is a boto3 S3 client (any S3-compatible store, e.g. Cloudflare R2 or
+    MinIO, via its `endpoint_url`). Two URL modes:
+
+    - `public_base_url`: the bucket (or a CDN in front of it) is publicly
+      readable; the URL is `<public_base_url>/<prefix><id>`.
+    - `presign_expiry_seconds`: the bucket stays private; the URL is a presigned
+      GET URL valid that long (SigV4 caps it at 7 days). Keep it above the batch
+      turnaround (OpenRouter via Vertex can take 96 h). For R2 the client needs
+      `signature_version="s3v4"`.
+
+    Exactly one of the two must be given.
     """
 
-    def __init__(self, client, bucket: str, public_base_url: str, *, prefix: str = "llm-images/"):
+    MAX_PRESIGN_SECONDS = 7 * 24 * 3600  # SigV4 presigned URL limit (S3, R2)
+
+    def __init__(self, client, bucket: str, public_base_url: str | None = None, *,
+                 prefix: str = "llm-images/", presign_expiry_seconds: int | None = None):
+        if (public_base_url is None) == (presign_expiry_seconds is None):
+            raise ValueError("give exactly one of public_base_url and presign_expiry_seconds")
+        if presign_expiry_seconds is not None and not (
+                0 < presign_expiry_seconds <= self.MAX_PRESIGN_SECONDS):
+            raise ValueError(f"presign_expiry_seconds must be in (0, {self.MAX_PRESIGN_SECONDS}]")
         self._client = client
         self._bucket = bucket
-        self._base = public_base_url.rstrip("/")
+        self._base = public_base_url.rstrip("/") if public_base_url is not None else None
         self._prefix = prefix
+        self._expiry = presign_expiry_seconds
 
     def put(self, data: bytes, content_type: str) -> tuple[str, str]:
         image_id = new_image_id(content_type)
-        self._client.put_object(Bucket=self._bucket, Key=self._prefix + image_id,
-                                Body=data, ContentType=content_type)
-        return image_id, f"{self._base}/{self._prefix}{image_id}"
+        key = self._prefix + image_id
+        self._client.put_object(Bucket=self._bucket, Key=key, Body=data, ContentType=content_type)
+        if self._base is not None:
+            return image_id, f"{self._base}/{key}"
+        url = self._client.generate_presigned_url(
+            "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=self._expiry)
+        return image_id, url
 
     def delete(self, image_id: str) -> None:
         self._client.delete_object(Bucket=self._bucket, Key=self._prefix + image_id)

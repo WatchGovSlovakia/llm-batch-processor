@@ -174,6 +174,11 @@ without it fails at submit with `400`. Research and probe results are in
   # A publicly readable S3 bucket (`pip install "llm-batch[s3]"`), e.g. MinIO:
   host = S3ImageHost(boto3.client("s3", endpoint_url=...), "bucket", "https://asset.example.org")
 
+  # A private bucket with presigned GET URLs (max 7 days), e.g. Cloudflare R2:
+  r2 = boto3.client("s3", endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+                    region_name="auto", config=botocore.config.Config(signature_version="s3v4"))
+  host = S3ImageHost(r2, "bucket", presign_expiry_seconds=4 * 86400)
+
   pipeline = Pipeline("./state", mode="batch", image_host=host)
   ```
 

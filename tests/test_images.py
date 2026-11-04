@@ -134,6 +134,11 @@ class FakeS3:
     def delete_object(self, Bucket, Key):
         self.objects.pop((Bucket, Key), None)
 
+    def generate_presigned_url(self, ClientMethod, Params, ExpiresIn):
+        assert ClientMethod == "get_object"
+        return (f"https://acc.r2.example/{Params['Bucket']}/{Params['Key']}"
+                f"?X-Amz-Expires={ExpiresIn}&X-Amz-Signature=sig")
+
     def get_paginator(self, name):
         assert name == "list_objects_v2"
         s3 = self
@@ -161,6 +166,29 @@ def test_s3_host_puts_public_objects_and_sweeps_orphans():
 
     host.delete(image_id)
     assert s3.objects == {}
+
+
+def test_s3_host_presigns_urls_for_a_private_bucket():
+    s3 = FakeS3()
+    host = S3ImageHost(s3, "bucket", prefix="p/", presign_expiry_seconds=4 * 86400)
+
+    image_id, url = host.put(PNG, "image/png")
+    assert url == (f"https://acc.r2.example/bucket/p/{image_id}"
+                   f"?X-Amz-Expires={4 * 86400}&X-Amz-Signature=sig")
+    assert ("bucket", f"p/{image_id}") in s3.objects
+    host.delete(image_id)
+    assert s3.objects == {}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},                                                                   # neither URL mode
+    {"public_base_url": "https://a.example", "presign_expiry_seconds": 60},  # both
+    {"presign_expiry_seconds": 0},
+    {"presign_expiry_seconds": 7 * 86400 + 1},                            # above the SigV4 cap
+])
+def test_s3_host_rejects_bad_url_modes(kwargs):
+    with pytest.raises(ValueError):
+        S3ImageHost(FakeS3(), "bucket", **kwargs)
 
 
 # --- Job wiring -------------------------------------------------------------------
