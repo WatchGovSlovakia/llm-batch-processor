@@ -180,6 +180,54 @@ def test_s3_host_presigns_urls_for_a_private_bucket():
     assert s3.objects == {}
 
 
+class FakeVersionedS3(FakeS3):
+    """B2-like: the bucket keeps versions; a delete without VersionId only adds a
+    delete marker (B2 "hides" the file, and the hidden version is still billed)."""
+
+    def __init__(self):
+        super().__init__()
+        self.versions = []  # [{"Key", "VersionId", "marker"}]
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        super().put_object(Bucket, Key, Body, ContentType)
+        self.versions.append({"Key": Key, "VersionId": f"v{len(self.versions)}", "marker": False})
+
+    def delete_object(self, Bucket, Key, VersionId=None):
+        if VersionId is None:
+            self.objects.pop((Bucket, Key), None)
+            self.versions.append({"Key": Key, "VersionId": f"v{len(self.versions)}", "marker": True})
+        else:
+            self.versions = [v for v in self.versions if v["VersionId"] != VersionId]
+
+    def list_object_versions(self, Bucket, Prefix):
+        match = [v for v in self.versions if v["Key"].startswith(Prefix)]
+        return {"Versions": [{"Key": v["Key"], "VersionId": v["VersionId"]} for v in match if not v["marker"]],
+                "DeleteMarkers": [{"Key": v["Key"], "VersionId": v["VersionId"]} for v in match if v["marker"]]}
+
+
+def test_s3_host_delete_removes_every_version_on_a_versioned_bucket():
+    s3 = FakeVersionedS3()
+    host = S3ImageHost(s3, "bucket", prefix="p/", presign_expiry_seconds=86400)
+    image_id, _ = host.put(PNG, "image/png")
+    other, _ = host.put(PNG, "image/png")
+    host.delete(image_id)
+    assert s3.objects == {("bucket", f"p/{other}"): s3.objects[("bucket", f"p/{other}")]}
+    assert [v["Key"] for v in s3.versions] == [f"p/{other}"]  # no hidden version, no marker left
+
+
+def test_s3_host_delete_works_without_version_listing():
+    """R2 and other unversioned stores: a missing or failing ListObjectVersions is ignored."""
+    s3 = FakeS3()
+    host = S3ImageHost(s3, "bucket", prefix="p/", presign_expiry_seconds=86400)
+    image_id, _ = host.put(PNG, "image/png")
+
+    def broken(**kwargs):
+        raise RuntimeError("NotImplemented")
+    s3.list_object_versions = broken
+    host.delete(image_id)
+    assert s3.objects == {}
+
+
 @pytest.mark.parametrize("kwargs", [
     {},                                                                   # neither URL mode
     {"public_base_url": "https://a.example", "presign_expiry_seconds": 60},  # both

@@ -199,7 +199,24 @@ class S3ImageHost:
         return image_id, url
 
     def delete(self, image_id: str) -> None:
-        self._client.delete_object(Bucket=self._bucket, Key=self._prefix + image_id)
+        """Delete the object, and on a versioned bucket every version of it.
+
+        A plain DeleteObject on a versioned bucket (Backblaze B2 always keeps
+        versions) only adds a delete marker: B2 "hides" the file, and the hidden
+        version stays billed until a lifecycle rule removes it, which takes one to
+        two days. Deleting each version by VersionId removes it at once. Stores
+        without versioning (R2) may not implement ListObjectVersions; that step
+        is then skipped."""
+        key = self._prefix + image_id
+        self._client.delete_object(Bucket=self._bucket, Key=key)
+        try:
+            listing = self._client.list_object_versions(Bucket=self._bucket, Prefix=key)
+        except Exception:
+            return
+        for entry in (listing.get("Versions") or []) + (listing.get("DeleteMarkers") or []):
+            version_id = entry.get("VersionId")
+            if entry.get("Key") == key and version_id and version_id != "null":
+                self._client.delete_object(Bucket=self._bucket, Key=key, VersionId=version_id)
 
     def delete_orphans(self, live_ids: set, older_than_days: float) -> list[str]:
         cutoff, deleted = _cutoff(older_than_days), []
